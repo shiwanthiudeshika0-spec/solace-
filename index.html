@@ -366,7 +366,7 @@
       gap: 8px;
     }
 
-    /* Animated Golden SVG Reactions (Direct, no ad gate) */
+    /* Animated Golden SVG Reactions */
     .gift-btn {
       position: relative;
       display: inline-flex;
@@ -497,7 +497,7 @@
       font-size: 0.9rem;
     }
 
-    /* Overlay Modals (resilient across WebViews) */
+    /* Overlay Modals */
     .overlay {
       position: fixed;
       inset: 0;
@@ -731,7 +731,7 @@
       <div id="modalStatus" class="modal-status"></div>
       <div class="modal-foot">
         <button id="cancelComposerBtn" class="btn-outline" type="button">Cancel</button>
-        <button class="btn-solid" type="submit">Release</button>
+        <button id="releaseBtn" class="btn-solid" type="submit">Release</button>
       </div>
     </form>
   </div>
@@ -771,16 +771,19 @@
   </div>
 
   <script>
+    const SUPABASE_URL = "https://bmyqpfihhcvhigmdbyii.supabase.co";
+    const SUPABASE_ANON_KEY = "PASTE_YOUR_PUBLISHABLE_KEY_HERE";
+
     const DAILY_LIMIT = 200;
     const TTL_MS = 24 * 60 * 60 * 1000;
     const AUTO_ENTER_MS = 5000;
     const RING_LEN = 591;
 
     const KEYS = {
-      entries: "solace_entries_v3",
       archive: "solace_mine_archive_v1",
       name: "solace_display_name_v1",
-      theme: "solace_theme_v1"
+      theme: "solace_theme_v1",
+      device: "solace_device_id"
     };
 
     let currentTab = "joy";
@@ -789,6 +792,8 @@
     let rafId = null;
     let welcomeStart = 0;
     let entering = false;
+    let latestActiveNotes = [];
+    let isSubmitting = false;
 
     const welcomeView = document.getElementById("welcomeView");
     const appView = document.getElementById("appView");
@@ -811,6 +816,23 @@
         localStorage.setItem(key, JSON.stringify(value));
       } catch {}
     }
+
+    function getDeviceId() {
+      try {
+        let id = localStorage.getItem(KEYS.device);
+        if (!id) {
+          id = (crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+          localStorage.setItem(KEYS.device, id);
+        }
+        return id;
+      } catch {
+        return "anon-device";
+      }
+    }
+
+    const DEVICE_ID = getDeviceId();
 
     function getDisplayName() {
       try {
@@ -854,53 +876,97 @@
       applyTheme(document.body.dataset.theme === "dark" ? "light" : "dark");
     });
 
-    function dayStamp() {
-      return new Date().toISOString().slice(0, 10);
+    function sbHeaders(extra = {}) {
+      return {
+        "apikey": SUPABASE_ANON_KEY,
+        "Authorization": `Bearer ${SUPABASE_ANON_KEY}`,
+        "Content-Type": "application/json",
+        ...extra
+      };
     }
 
-    function syncExpiration() {
-      const now = Date.now();
-      const entries = safeRead(KEYS.entries, []);
-      const archive = safeRead(KEYS.archive, []);
-      const active = [];
-      let changed = false;
+    function mapRow(row) {
+      const createdAt = row.created_at ? new Date(row.created_at).getTime() : Date.now();
+      return {
+        id: row.id,
+        stream: row.stream,
+        author: row.author_name || "Guest",
+        authorDeviceId: row.author_device_id || "",
+        text: row.text,
+        isMine: row.author_device_id === DEVICE_ID,
+        createdAt,
+        goldenHearts: row.hearts || 0,
+        goldenPats: row.pats || 0
+      };
+    }
 
-      for (const item of entries) {
-        if (now - item.createdAt >= TTL_MS) {
-          changed = true;
-          if (item.isMine) {
-            const exists = archive.some((a) => a.id === item.id);
-            if (!exists) {
-              archive.unshift({
-                id: item.id,
-                stream: item.stream,
-                author: item.author || getDisplayName() || "You",
-                text: item.text,
-                createdAt: item.createdAt,
-                archivedAt: now,
-                goldenHearts: item.goldenHearts || 0,
-                goldenPats: item.goldenPats || 0
-              });
-            }
-          }
-        } else {
-          active.push(item);
-        }
+    async function fetchRecentNotes() {
+      const sinceIso = new Date(Date.now() - TTL_MS).toISOString();
+      const url = `${SUPABASE_URL}/rest/v1/notes?select=*&created_at=gte.${encodeURIComponent(sinceIso)}&order=created_at.desc&limit=500`;
+      const res = await fetch(url, { headers: sbHeaders() });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || `HTTP ${res.status}`);
       }
+      const rows = await res.json();
+      return Array.isArray(rows) ? rows.map(mapRow) : [];
+    }
 
-      if (changed) {
-        safeWrite(KEYS.entries, active);
-        safeWrite(KEYS.archive, archive);
+    async function createNoteOnServer({ stream, text, authorName }) {
+      const url = `${SUPABASE_URL}/rest/v1/notes`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: sbHeaders({ "Prefer": "return=representation" }),
+        body: JSON.stringify({
+          stream,
+          text,
+          author_name: authorName || "Guest",
+          author_device_id: DEVICE_ID
+        })
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || `HTTP ${res.status}`);
       }
-      return { active, archive };
+      const rows = await res.json();
+      return Array.isArray(rows) && rows[0] ? mapRow(rows[0]) : null;
+    }
+
+    async function patchReactionOnServer(id, field, nextValue) {
+      const url = `${SUPABASE_URL}/rest/v1/notes?id=eq.${encodeURIComponent(id)}`;
+      const res = await fetch(url, {
+        method: "PATCH",
+        headers: sbHeaders({ "Prefer": "return=minimal" }),
+        body: JSON.stringify({ [field]: nextValue })
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || `HTTP ${res.status}`);
+      }
+    }
+
+    async function deleteNoteOnServer(id) {
+      const url = `${SUPABASE_URL}/rest/v1/notes?id=eq.${encodeURIComponent(id)}&author_device_id=eq.${encodeURIComponent(DEVICE_ID)}`;
+      const res = await fetch(url, {
+        method: "DELETE",
+        headers: sbHeaders({ "Prefer": "return=minimal" })
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || `HTTP ${res.status}`);
+      }
+    }
+
+    function dayStampFromMs(ms) {
+      return new Date(ms).toISOString().slice(0, 10);
     }
 
     function countsToday(active) {
-      const today = dayStamp();
+      const today = dayStampFromMs(Date.now());
       let joy = 0;
       let sorrow = 0;
       for (const item of active) {
-        if (item.day === today) {
+        if (dayStampFromMs(item.createdAt) === today) {
           if (item.stream === "joy") joy += 1;
           if (item.stream === "sorrow") sorrow += 1;
         }
@@ -963,8 +1029,7 @@
       `).join("");
     }
 
-    function render() {
-      const { active, archive } = syncExpiration();
+    function renderFeed(active, archive, errorMsg = "") {
       const { joy, sorrow } = countsToday(active);
 
       document.getElementById("joyQuota").textContent = `${joy} / ${DAILY_LIMIT}`;
@@ -981,7 +1046,8 @@
 
       if (currentTab === "mine") {
         const myActive = active.filter((e) => e.isMine).sort((a, b) => b.createdAt - a.createdAt);
-        let html = `<div class="section-title">Active (24h)</div>`;
+        let html = errorMsg ? `<div class="empty">${esc(errorMsg)}</div>` : "";
+        html += `<div class="section-title">Active (24h)</div>`;
         if (!myActive.length) {
           html += `<div class="empty">No active notes in Mine.</div>`;
         } else {
@@ -1010,6 +1076,11 @@
         return;
       }
 
+      if (errorMsg) {
+        feed.innerHTML = `<div class="empty">Could not load public feed: ${esc(errorMsg)}</div>`;
+        return;
+      }
+
       const items = active
         .filter((e) => e.stream === currentTab)
         .sort((a, b) => b.createdAt - a.createdAt);
@@ -1020,6 +1091,20 @@
       }
 
       feed.innerHTML = items.map((e) => entryCardHtml(e, true)).join("");
+    }
+
+    async function refreshFeed(showLoading = false) {
+      const archive = safeRead(KEYS.archive, []);
+      if (showLoading && !latestActiveNotes.length) {
+        document.getElementById("feed").innerHTML = `<div class="empty">Syncing public feed...</div>`;
+      }
+      try {
+        const active = await fetchRecentNotes();
+        latestActiveNotes = active;
+        renderFeed(active, archive, "");
+      } catch (err) {
+        renderFeed(latestActiveNotes, archive, err.message || "Network error");
+      }
     }
 
     function entryCardHtml(e, showGift) {
@@ -1107,7 +1192,8 @@
         welcomeView.classList.add("hidden");
         welcomeView.classList.remove("leaving");
         appView.classList.add("active");
-        render();
+        renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
+        refreshFeed(true);
         requestAnimationFrame(() => appView.classList.add("visible"));
         maybeOnboardName();
       }, 380);
@@ -1132,7 +1218,7 @@
       if (!val) return;
       setDisplayName(val);
       nameOverlay.classList.remove("open");
-      render();
+      renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
     });
 
     function openComposerFor(stream) {
@@ -1146,97 +1232,136 @@
 
     document.getElementById("tabJoy").addEventListener("click", () => {
       if (currentTab === "joy") openComposerFor("joy");
-      else { currentTab = "joy"; render(); }
+      else { currentTab = "joy"; refreshFeed(false); }
     });
 
     document.getElementById("tabSorrow").addEventListener("click", () => {
       if (currentTab === "sorrow") openComposerFor("sorrow");
-      else { currentTab = "sorrow"; render(); }
+      else { currentTab = "sorrow"; refreshFeed(false); }
     });
 
     document.getElementById("tabMine").addEventListener("click", () => {
       currentTab = "mine";
-      render();
+      refreshFeed(false);
     });
 
     document.getElementById("cancelComposerBtn").addEventListener("click", () => {
       composerOverlay.classList.remove("open");
     });
 
-    document.getElementById("composerForm").addEventListener("submit", (e) => {
+    document.getElementById("composerForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (isSubmitting) return;
       const input = document.getElementById("noteInput");
+      const statusEl = document.getElementById("modalStatus");
+      const releaseBtn = document.getElementById("releaseBtn");
       const text = input.value.trim();
       if (!text) return;
 
-      const { active } = syncExpiration();
-      const counts = countsToday(active);
+      const counts = countsToday(latestActiveNotes);
       if (counts[composerStream] >= DAILY_LIMIT) {
-        document.getElementById("modalStatus").textContent = `Daily limit reached (${DAILY_LIMIT} / ${DAILY_LIMIT}).`;
+        statusEl.textContent = `Daily limit reached (${DAILY_LIMIT} / ${DAILY_LIMIT}).`;
         return;
       }
 
-      active.push({
-        id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
-        stream: composerStream,
-        author: getDisplayName() || "Guest",
-        text,
-        isMine: document.getElementById("keepMineInput").checked,
-        day: dayStamp(),
-        createdAt: Date.now(),
-        goldenHearts: 0,
-        goldenPats: 0
-      });
+      isSubmitting = true;
+      releaseBtn.disabled = true;
+      statusEl.textContent = "Releasing to public feed...";
 
-      safeWrite(KEYS.entries, active);
-      input.value = "";
-      currentTab = composerStream;
-      composerOverlay.classList.remove("open");
-      render();
+      try {
+        const created = await createNoteOnServer({
+          stream: composerStream,
+          text,
+          authorName: getDisplayName() || "Guest"
+        });
+
+        if (created) {
+          latestActiveNotes = [created, ...latestActiveNotes.filter((x) => x.id !== created.id)];
+        }
+
+        if (document.getElementById("keepMineInput").checked && created) {
+          const archive = safeRead(KEYS.archive, []);
+          if (!archive.some((a) => a.id === created.id)) {
+            archive.unshift({
+              id: created.id,
+              stream: created.stream,
+              author: created.author,
+              text: created.text,
+              createdAt: created.createdAt,
+              archivedAt: Date.now(),
+              goldenHearts: 0,
+              goldenPats: 0
+            });
+            safeWrite(KEYS.archive, archive);
+          }
+        }
+
+        input.value = "";
+        statusEl.textContent = "";
+        currentTab = composerStream;
+        composerOverlay.classList.remove("open");
+        renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
+        refreshFeed(false);
+      } catch (err) {
+        statusEl.textContent = `Failed: ${err.message || "Try again"}`;
+      } finally {
+        isSubmitting = false;
+        releaseBtn.disabled = false;
+      }
     });
 
-    document.getElementById("feed").addEventListener("click", (e) => {
+    document.getElementById("feed").addEventListener("click", async (e) => {
       const card = e.target.closest(".entry");
       if (!card) return;
 
       if (e.target.closest("button[data-gift]")) {
         const id = card.dataset.id;
         const stream = card.dataset.stream;
-        const { active } = syncExpiration();
-        const item = active.find((x) => x.id === id);
+        const item = latestActiveNotes.find((x) => x.id === id);
         if (!item) return;
 
-        if (stream === "joy") item.goldenHearts = (item.goldenHearts || 0) + 1;
-        else item.goldenPats = (item.goldenPats || 0) + 1;
+        const field = stream === "joy" ? "hearts" : "pats";
+        const nextVal = (stream === "joy" ? (item.goldenHearts || 0) : (item.goldenPats || 0)) + 1;
 
-        safeWrite(KEYS.entries, active);
-        render();
+        if (stream === "joy") item.goldenHearts = nextVal;
+        else item.goldenPats = nextVal;
 
-        const btn = document.querySelector(`.entry[data-id="${id}"] .gift-btn`);
+        renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
+        const btn = document.querySelector(`.entry[data-id="${CSS.escape(id)}"] .gift-btn`);
         if (btn) triggerReactionAnimation(btn, stream);
+
+        try {
+          await patchReactionOnServer(id, field, nextVal);
+        } catch {
+          refreshFeed(false);
+        }
         return;
       }
 
       if (e.target.closest("button[data-del-active]")) {
         const id = card.dataset.id;
-        const { active } = syncExpiration();
-        safeWrite(KEYS.entries, active.filter((x) => x.id !== id));
-        render();
+        latestActiveNotes = latestActiveNotes.filter((x) => x.id !== id);
+        renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
+        try {
+          await deleteNoteOnServer(id);
+        } catch {
+          refreshFeed(false);
+        }
         return;
       }
 
       if (e.target.closest("button[data-del-archive]")) {
         const id = card.dataset.archiveId;
-        const { archive } = syncExpiration();
-        safeWrite(KEYS.archive, archive.filter((x) => x.id !== id));
-        render();
+        const archive = safeRead(KEYS.archive, []).filter((x) => x.id !== id);
+        safeWrite(KEYS.archive, archive);
+        renderFeed(latestActiveNotes, archive, "");
       }
     });
 
     /* Menu Drawer */
     document.getElementById("openMenuBtn").addEventListener("click", () => {
       updateUserChip();
-      renderDrawerArchive(syncExpiration().archive);
+      renderDrawerArchive(safeRead(KEYS.archive, []));
       menuBackdrop.classList.add("open");
     });
 
@@ -1252,7 +1377,7 @@
       const val = document.getElementById("menuNameInput").value.trim();
       if (!val) return;
       setDisplayName(val);
-      render();
+      renderFeed(latestActiveNotes, safeRead(KEYS.archive, []), "");
     });
 
     document.getElementById("drawerArchiveList").addEventListener("click", (e) => {
@@ -1261,15 +1386,21 @@
       const row = btn.closest(".archive-item");
       const id = row && row.dataset.archiveId;
       if (!id) return;
-      const { archive } = syncExpiration();
-      safeWrite(KEYS.archive, archive.filter((x) => x.id !== id));
-      render();
+      const archive = safeRead(KEYS.archive, []).filter((x) => x.id !== id);
+      safeWrite(KEYS.archive, archive);
+      renderFeed(latestActiveNotes, archive, "");
     });
 
     document.getElementById("clearArchiveBtn").addEventListener("click", () => {
       safeWrite(KEYS.archive, []);
-      render();
+      renderFeed(latestActiveNotes, [], "");
     });
+
+    setInterval(() => {
+      if (appView.classList.contains("active")) {
+        refreshFeed(false);
+      }
+    }, 20000);
 
     startAutoEnter();
   </script>
